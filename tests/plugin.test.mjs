@@ -593,7 +593,9 @@ test('scripts/build.mjs builds plugin.js preserving /**! banner and stripping JS
 
     assert.equal(result.status, 0, result.stderr || result.stdout);
     const built = fs.readFileSync(outFile, 'utf8');
-    assert.match(built, /^\/\*\*![\s\S]*@version 0\.2\.0[\s\S]*\*\//);
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    const escapedVersion = String(pkg.version).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    assert.match(built, new RegExp(`^\\/\\*\\*![\\s\\S]*@version ${escapedVersion}[\\s\\S]*\\*\\/`));
     assert.doesNotMatch(built, /\/\/\/ <reference/);
     assert.doesNotMatch(built, /noinspection/);
     assert.doesNotMatch(built, /@param/);
@@ -756,7 +758,7 @@ test('stripComments preserves ES5.1 §7.3 LineTerminator boundaries across CR, L
   assert.equal(stripComments('var a = 1;\u2029'), 'var a = 1;\u2029');
 });
 
-test('stripComments rescans template literal braces and regex literals without stripping content', () => {
+test('stripComments extracts prettier/plugins/babel AST comment spans across template literal braces and regex literals', () => {
   const input = [
     'var a = `head ${ { k: 1 /* strip */ } } /* keep */ // keep`;',
     'var b = `m1 ${1} /* keep1 */ ${ `nested ${2} /* keep2 */` } // keep3`;',
@@ -828,7 +830,7 @@ test('stripComments and buildPlugin handle division after contextual/future-rese
   }
 });
 
-test('stripComments still rescans regex literals after for-of, async await, and generator yield', () => {
+test('stripComments extracts prettier/plugins/babel AST comment spans after for-of, async await, and generator yield', () => {
   const input = [
     'for (var x of /a\\/\\*keep\\*\\//g) {} /* strip */',
     'async function f() { return await /b\\/\\*keep\\*\\//g; /* strip */ }',
@@ -1108,5 +1110,183 @@ test('tsc --noEmit rejects invalid @kidthales/pgmmv-types usage under checkJs', 
     assert.match(output, /TS2322/);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('buildPlugin defaults trailingComma to none without .prettierrc and writes to canonical realOutput', async () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pgmmv-build-parity-'));
+  try {
+    const distDir = path.join(tempRoot, 'dist');
+    const realSubDir = path.join(distDir, 'real-sub');
+    const aliasSubDir = path.join(distDir, 'alias-sub');
+    fs.mkdirSync(realSubDir, { recursive: true });
+    const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.symlinkSync(realSubDir, aliasSubDir, symlinkType);
+
+    fs.writeFileSync(
+      path.join(tempRoot, 'package.json'),
+      JSON.stringify({ name: '@kidthales/parity-plugin', version: '0.2.0' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tempRoot, 'plugin.js'),
+      [
+        '/**! @license MIT */',
+        'var cfg = {',
+        "  alpha: 'long-property-value-one',",
+        "  beta: 'long-property-value-two',",
+        "  gamma: 'long-property-value-three',",
+        '};'
+      ].join('\n'),
+      'utf8'
+    );
+
+    const outPath = await buildPlugin({
+      rootDir: tempRoot,
+      cwd: tempRoot,
+      outputArg: path.join('dist', 'alias-sub', 'bundle.js')
+    });
+    const expectedRealOutput = path.join(fs.realpathSync(realSubDir), 'bundle.js');
+    assert.equal(outPath, expectedRealOutput);
+    assert.equal(fs.existsSync(expectedRealOutput), true);
+
+    const built = fs.readFileSync(expectedRealOutput, 'utf8');
+    assert.doesNotMatch(built, /three',\s*\n\s*\}/);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('stripComments preserves leading trivia when splitting parser-merged CommentBlock spans', () => {
+  const input = [
+    '/**\n * strip me\n */\n   /*! keep banner */',
+    '/**\n * strip second\n */ /**!\n * keep secondary\n */',
+    'var x = 1;'
+  ].join('\n');
+
+  const output = stripComments(input);
+  assert.doesNotMatch(output, /strip me/);
+  assert.doesNotMatch(output, /strip second/);
+  assert.match(output, /\n {3}\/\*! keep banner \*\//);
+  assert.match(output, / \/\*\*!\n \* keep secondary\n \*\//);
+  assert.match(output, /var x = 1;/);
+});
+
+test('resolveSwitchVariableObject defers instance lookup and falls back cleanly on nullish instances/variables', () => {
+  const { XId, YId, ParentObjectInstanceIDId } = AGTK_CONSTANTS.objects.variables;
+  const { ProjectCommon, SelfObject, ParentObject } = AGTK_CONSTANTS.switchVariableObjects;
+  const { UnsetObject, commandBehavior } = AGTK_CONSTANTS.actionCommands;
+
+  const instances = {
+    1: { variables: { [XId]: 17, [YId]: 33, [ParentObjectInstanceIDId]: UnsetObject } },
+    2: { variables: { [XId]: 17, [YId]: 33 } },
+    3: { variables: { [XId]: 17, [YId]: 33, [ParentObjectInstanceIDId]: 999 } }
+  };
+
+  let getCalls = 0;
+  let overrideFirstLookup = null;
+  const { Agtk, cc } = createMockRuntime({
+    tileWidth: 16,
+    tileHeight: 16,
+    projectVariables: { 5: 0.25 },
+    instances
+  });
+  const baseGet = Agtk.objectInstances.get;
+  Agtk.objectInstances.get = (id) => {
+    getCalls += 1;
+    if (overrideFirstLookup && getCalls === 1) {
+      return overrideFirstLookup(id);
+    }
+    if (id === 999) {
+      return null;
+    }
+    return baseGet(id);
+  };
+
+  const plugin = loadPlugin({ Agtk, cc, window: {} });
+  plugin.initialize();
+
+  // ProjectCommon and UnsetObject must not call objectInstances.get inside resolveSwitchVariableObject.
+  getCalls = 0;
+  assert.equal(
+    plugin.execActionCommand(
+      0,
+      [
+        { id: 100, value: ProjectCommon },
+        { id: 0, value: 5 },
+        { id: 1, value: 5 }
+      ],
+      10,
+      1
+    ),
+    commandBehavior.CommandBehaviorNext
+  );
+  assert.equal(getCalls, 1);
+  assert.equal(instances[1].variables[XId], 20);
+  assert.equal(instances[1].variables[YId], 36);
+
+  getCalls = 0;
+  instances[1].variables[XId] = 17;
+  instances[1].variables[YId] = 33;
+  assert.equal(
+    plugin.execActionCommand(
+      0,
+      [
+        { id: 100, value: UnsetObject },
+        { id: 0, value: 5 },
+        { id: 1, value: 5 }
+      ],
+      10,
+      1
+    ),
+    commandBehavior.CommandBehaviorNext
+  );
+  assert.equal(getCalls, 1);
+  assert.equal(instances[1].variables[XId], 24);
+  assert.equal(instances[1].variables[YId], 40);
+
+  // ParentObject with UnsetObject parent ID, missing ParentObjectInstanceIDId variable, and null parent instance -> 0.5 center.
+  for (const instId of [1, 2, 3]) {
+    instances[instId].variables[XId] = 17;
+    instances[instId].variables[YId] = 33;
+    assert.equal(
+      plugin.execActionCommand(
+        0,
+        [
+          { id: 100, value: ParentObject },
+          { id: 0, value: 5 },
+          { id: 1, value: 5 }
+        ],
+        10,
+        instId
+      ),
+      commandBehavior.CommandBehaviorNext
+    );
+    assert.equal(instances[instId].variables[XId], 24);
+    assert.equal(instances[instId].variables[YId], 40);
+  }
+
+  // SelfObject and ParentObject when resolveSwitchVariableObject receives null or { variables: null } -> 0.5 center.
+  for (const [objSource, firstResult] of [
+    [SelfObject, null],
+    [ParentObject, null],
+    [ParentObject, { variables: null }]
+  ]) {
+    getCalls = 0;
+    overrideFirstLookup = () => firstResult;
+    instances[1].variables[XId] = 17;
+    assert.equal(
+      plugin.execActionCommand(
+        1,
+        [
+          { id: 100, value: objSource },
+          { id: 0, value: 5 }
+        ],
+        10,
+        1
+      ),
+      commandBehavior.CommandBehaviorNext
+    );
+    assert.equal(instances[1].variables[XId], 24);
   }
 });
